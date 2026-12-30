@@ -135,6 +135,91 @@ test("frontmatter changes and removal invalidate cached dates", async () => {
   assert.equal(cache.find(file.path), null);
 });
 
+test("resolution events expose only final matches across overlapping calendars", async () => {
+  const { app, plugin } = setup([calendar("A"), calendar("B")]);
+  await app.vault.createFolder("daily");
+  const file = await app.vault.create("daily/2026-10-26.md", "text");
+  app.metadataCache.caches.set(file, { frontmatter: { day: "2026-10-27" } });
+  app.workspace.ready = false;
+  const cache = new PeriodicNotesCache(app, plugin);
+  const events = [];
+  app.workspace.on("periodic-notes:resolve", (period, target) => {
+    assert.equal(target, file);
+    events.push([period, ...["A", "B"].map(id => cache.find(file.path, id)?.date.format("YYYY-MM-DD"))]);
+  });
+  await cache.load();
+  app.workspace.readyCallbacks.forEach((cb) => cb());
+  assert.deepEqual(events, [["day", "2026-10-27", "2026-10-27"]]);
+  events.length = 0;
+  app.metadataCache.trigger("changed", file, "", { frontmatter: { day: "2026-10-28" } });
+  app.metadataCache.trigger("changed", file, "edited", { frontmatter: { day: "2026-10-28", reviewed: true } });
+  app.metadataCache.trigger("changed", file, "", {});
+  app.metadataCache.trigger("changed", file, "edited", {});
+  assert.deepEqual(events, [
+    ["day", "2026-10-28", "2026-10-28"],
+    ["day", "2026-10-26", "2026-10-26"],
+  ]);
+});
+
+test("renaming a note resolves once and moving it out removes the old period", async () => {
+  const { app, plugin } = setup();
+  await app.vault.createFolder("daily");
+  const file = await app.vault.create("daily/2026-10-26.md", "text");
+  app.metadataCache.caches.set(file, {});
+  const cache = await cacheFor(app, plugin);
+  const events = [];
+  app.workspace.on("periodic-notes:resolve", (period, target) => {
+    events.push([period, cache.find(target.path)?.date.format("YYYY-MM-DD")]);
+  });
+  for (const path of ["daily/2026-10-27.md", "outside/2026-10-27.md"]) {
+    const oldPath = file.path;
+    file.path = path;
+    app.vault.files.delete(oldPath);
+    app.vault.files.set(path, file);
+    app.vault.trigger("rename", file, oldPath);
+    assert.equal(cache.find(oldPath), null);
+  }
+  assert.deepEqual(events, [["day", "2026-10-27"], ["day", undefined]]);
+});
+
+test("rename keeps each calendar's frontmatter date until metadata is available", async () => {
+  const { app, plugin } = setup([calendar("A"), calendar("B"), calendar("C", "daily/in")]);
+  await app.vault.createFolder("daily/in");
+  const oldPath = "daily/in/note.md";
+  const file = await app.vault.create(oldPath, "text");
+  app.metadataCache.caches.set(file, { frontmatter: { day: "2026-10-28" } });
+  const cache = await cacheFor(app, plugin);
+  app.metadataCache.caches.delete(file);
+  file.path = "daily/2026-10-30.md";
+  app.vault.files.delete(oldPath);
+  app.vault.files.set(file.path, file);
+  app.vault.trigger("rename", file, oldPath);
+  assert.equal(cache.find(oldPath), null);
+  assert.equal(cache.find(file.path, "C"), null);
+  for (const id of ["A", "B"]) {
+    const match = cache.find(file.path, id);
+    assert.equal(match.filePath, file.path);
+    assert.equal(match.date.format("YYYY-MM-DD"), "2026-10-28");
+  }
+  app.metadataCache.trigger("changed", file, "", {});
+  assert.equal(cache.find(file.path).date.format("YYYY-MM-DD"), "2026-10-30");
+});
+
+test("a delayed metadata event cannot revive a deleted file or overwrite its replacement", async () => {
+  const { app, plugin } = setup();
+  await app.vault.createFolder("daily");
+  const file = await app.vault.create("daily/2026-10-26.md", "old");
+  const cache = await cacheFor(app, plugin);
+  app.vault.files.delete(file.path);
+  app.vault.trigger("delete", file);
+  const stale = { frontmatter: { day: "2026-10-28" } };
+  app.metadataCache.trigger("changed", file, "", stale);
+  assert.equal(cache.find(file.path), null);
+  await app.vault.create(file.path, "new");
+  app.metadataCache.trigger("changed", file, "", stale);
+  assert.equal(cache.find(file.path).date.format("YYYY-MM-DD"), "2026-10-26");
+});
+
 test("invalid day frontmatter does not hide valid month frontmatter", async () => {
   const set = calendar();
   set.month = config("daily");
@@ -184,6 +269,24 @@ test("find prefers the active calendar set for overlapping folders", async () =>
   const cache = await cacheFor(app, plugin);
   plugin.settings.update((s) => ({ ...s, activeCalendarSet: "B" }));
   assert.equal(cache.find(file.path).calendarSet, "B");
+});
+
+test("local week navigation survives metadata changes and calendar switches at New Year", async () => {
+  const local = { id: "local", week: config("weekly", "gggg-[W]ww") };
+  const iso = { id: "iso", week: config("weekly", "GGGG-[W]WW") };
+  const { app, plugin } = setup([local, iso]);
+  await app.vault.createFolder("weekly");
+  const file = await app.vault.create("weekly/2027-W01.md", "text");
+  const cache = await cacheFor(app, plugin);
+  const dec30 = moment("2026-12-30", "YYYY-MM-DD", true);
+  assert.equal(cache.getPeriodicNote("local", "week", dec30), file);
+  app.metadataCache.trigger("changed", file, "edited", {});
+  assert.equal(cache.find(file.path).date.format("gggg-[W]ww"), "2027-W01");
+  plugin.settings.update(s => ({ ...s, activeCalendarSet: "iso" }));
+  app.workspace.trigger("periodic-notes:settings-updated");
+  assert.equal(cache.find(file.path).calendarSet, "iso");
+  assert.equal(cache.find(file.path).date.format("YYYY-MM-DD"), "2027-01-04");
+  assert.equal(cache.getPeriodicNote("local", "week", dec30), file);
 });
 
 test("weekly templates preserve the caller's Moment date", () => {

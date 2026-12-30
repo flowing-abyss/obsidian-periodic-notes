@@ -15,7 +15,12 @@ import { DEFAULT_FORMAT } from "./constants";
 import type PeriodicNotesPlugin from "./main";
 import { getLooselyMatchedDate } from "./parser";
 import { getDateInput } from "./settings/validation";
-import { granularities, type Granularity, type PeriodicConfig } from "./types";
+import {
+  granularities,
+  type CalendarSet,
+  type Granularity,
+  type PeriodicConfig,
+} from "./types";
 import { getPossibleFormats } from "./utils";
 
 export type MatchType = "filename" | "frontmatter" | "date-prefixed";
@@ -48,10 +53,6 @@ export interface PeriodicNoteCachedMetadata {
 
   /* "how" the match was made */
   matchData: PeriodicNoteMatchMatchData;
-}
-
-function getCanonicalDateString(_granularity: Granularity, date: Moment): string {
-  return date.toISOString();
 }
 
 function isInFolder(file: TFile, folder: string | undefined): boolean {
@@ -103,8 +104,6 @@ export class PeriodicNotesCache extends Component {
         if (c instanceof TFile && !visited.has(c)) {
           visited.add(c);
           this.resolve(c);
-          const metadata = this.app.metadataCache.getFileCache(c);
-          if (metadata) this.resolveChangedMetadata(c, "", metadata);
         } else if (c instanceof TFolder) {
           recurseChildren(c);
         }
@@ -119,7 +118,6 @@ export class PeriodicNotesCache extends Component {
           normalizePath(config.folder || "/")
         );
 
-        // Scan for filename matches
         recurseChildren(rootFolder);
       }
     }
@@ -130,69 +128,27 @@ export class PeriodicNotesCache extends Component {
     _data: string,
     cache: CachedMetadata
   ): void {
-    if (file.extension !== "md") return;
-    const previous = this.find(file.path);
-    // Metadata may have been removed or changed. Rebuild the filename fallback
-    // before applying the current frontmatter.
-    for (const cache of this.cachedFiles.values()) cache.delete(file.path);
-    this.resolve(file);
-    const manager = this.plugin.calendarSetManager;
-    // Check if file matches any calendar set
-    calendarsets: for (const calendarSet of manager.getCalendarSets()) {
-      const activeGranularities = granularities.filter((g) => calendarSet[g]?.enabled);
-      if (activeGranularities.length === 0) continue calendarsets;
-
-      granularities: for (const granularity of activeGranularities) {
-        if (!isInFolder(file, calendarSet[granularity]?.folder)) continue granularities;
-        const frontmatterEntry = parseFrontMatterEntry(cache.frontmatter, granularity);
-        if (!frontmatterEntry) continue granularities;
-
-        const format = DEFAULT_FORMAT[granularity];
-        let date: Moment;
-        if (typeof frontmatterEntry === "string") {
-          // e.g. `day: 2022-02-02`
-          date = window.moment(frontmatterEntry, format, true);
-          if (date.isValid()) {
-            this.set(calendarSet.id, file.path, {
-              calendarSet: calendarSet.id,
-              filePath: file.path,
-              date,
-              granularity,
-              canonicalDateStr: getCanonicalDateString(granularity, date),
-              matchData: {
-                exact: true,
-                matchType: "frontmatter",
-              },
-            });
-            continue calendarsets;
-          }
-        }
-      }
-    }
-    const metadata = this.find(file.path) ?? previous;
-    if (metadata) this.app.workspace.trigger("periodic-notes:resolve", metadata.granularity, file);
+    if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+    this.resolve(file, cache);
   }
 
   private resolveRename(file: TAbstractFile, oldPath: string): void {
     if (file instanceof TFile) {
-      const previous = this.find(oldPath);
-      this.removePath(oldPath);
-      this.resolve(file);
-      const metadata = this.app.metadataCache.getFileCache(file);
-      if (metadata) this.resolveChangedMetadata(file, "", metadata);
-      if (previous) this.app.workspace.trigger("periodic-notes:resolve", previous.granularity, file);
+      this.resolve(file, undefined, oldPath);
     } else if (file instanceof TFolder) {
       for (const child of file.children) {
         this.resolveRename(child, `${oldPath}/${child.name}`);
       }
-      this.removePath(oldPath);
+      this.removePath(oldPath, true);
     }
   }
 
-  private removePath(path: string): void {
+  private removePath(path: string, folder = false): void {
     for (const cache of this.cachedFiles.values()) {
+      cache.delete(path);
+      if (!folder) continue;
       for (const filePath of cache.keys()) {
-        if (filePath === path || filePath.startsWith(`${path}/`)) cache.delete(filePath);
+        if (filePath.startsWith(`${path}/`)) cache.delete(filePath);
       }
     }
   }
@@ -202,77 +158,93 @@ export class PeriodicNotesCache extends Component {
     if (file instanceof TFolder) {
       for (const child of file.children) this.resolveDelete(child);
     }
-    this.removePath(file.path);
+    this.removePath(file.path, file instanceof TFolder);
     if (previous) this.app.workspace.trigger("periodic-notes:resolve", previous.granularity, file);
   }
 
-  private resolve(file: TAbstractFile): void {
-    if (!(file instanceof TFile) || file.extension !== "md") return;
-    const manager = this.plugin.calendarSetManager;
-
-    // Check if file matches any calendar set
-    calendarsets: for (const calendarSet of manager.getCalendarSets()) {
-      const activeGranularities = granularities.filter((g) => calendarSet[g]?.enabled);
-      if (activeGranularities.length === 0) continue calendarsets;
-
-      // 'frontmatter' entries should supercede 'filename'
-      const existingEntry = this.cachedFiles.get(calendarSet.id)?.get(file.path);
-      if (existingEntry && existingEntry.matchData.matchType === "frontmatter") {
-        continue calendarsets;
-      }
-
-      granularities: for (const granularity of activeGranularities) {
-        if (!isInFolder(file, calendarSet[granularity]?.folder)) continue granularities;
-
-        const formats = getPossibleFormats(calendarSet, granularity);
-        const dateInputStr = getDateInput(file, formats[0], granularity);
-        const date = window.moment(dateInputStr, formats, true);
-        if (date.isValid()) {
-          const metadata = {
-            calendarSet: calendarSet.id,
-            filePath: file.path,
-            date,
-            granularity,
-            canonicalDateStr: getCanonicalDateString(granularity, date),
-            matchData: {
-              exact: true,
-              matchType: "filename",
-            },
-          } as PeriodicNoteCachedMetadata;
-          this.set(calendarSet.id, file.path, metadata);
-
-          this.app.workspace.trigger("periodic-notes:resolve", granularity, file);
-          continue calendarsets;
-        }
-      }
-
-      const nonStrictDate = activeGranularities.some((g) => isInFolder(file, calendarSet[g]?.folder))
-        ? getLooselyMatchedDate(file.basename)
-        : null;
-      if (nonStrictDate) {
-        this.set(calendarSet.id, file.path, {
-          calendarSet: calendarSet.id,
-          filePath: file.path,
-          date: nonStrictDate.date,
-          granularity: nonStrictDate.granularity,
-          canonicalDateStr: getCanonicalDateString(
-            nonStrictDate.granularity,
-            nonStrictDate.date
-          ),
-          matchData: {
-            exact: false,
-            matchType: "filename",
-          },
-        });
-
-        this.app.workspace.trigger(
-          "periodic-notes:resolve",
-          nonStrictDate.granularity,
-          file
-        );
-        continue;
+  private resolve(
+    file: TAbstractFile,
+    metadata?: CachedMetadata,
+    oldPath?: string
+  ): void {
+    if (!(file instanceof TFile)) return;
+    let changed = oldPath ? this.find(oldPath) : undefined;
+    if (file.extension === "md") {
+      const cache = metadata ?? this.app.metadataCache.getFileCache(file);
+      for (const calendar of this.plugin.calendarSetManager.getCalendarSets()) {
+        const previous = this.cachedFiles.get(calendar.id)?.get(file.path);
+        const renamed = !cache && oldPath ? this.find(oldPath, calendar.id) : null;
+        const match = this.match(file, calendar, cache?.frontmatter, previous, renamed);
+        if (match === previous) continue;
+        if (match) this.set(calendar.id, file.path, match);
+        else this.cachedFiles.get(calendar.id)?.delete(file.path);
+        changed = match ?? previous;
       }
     }
+    if (oldPath && oldPath !== file.path) this.removePath(oldPath);
+
+    // Consumers read the cache synchronously. Publish only after every set
+    // has its final match, including any frontmatter overrides.
+    if (changed) {
+      const period = this.find(file.path) ?? changed;
+      this.app.workspace.trigger("periodic-notes:resolve", period.granularity, file);
+    }
+  }
+
+  private match(
+    file: TFile,
+    calendar: CalendarSet,
+    frontmatter: CachedMetadata["frontmatter"],
+    previous: PeriodicNoteCachedMetadata | undefined,
+    renamed: PeriodicNoteCachedMetadata | null
+  ): PeriodicNoteCachedMetadata | undefined {
+    const periods = granularities.filter(
+      (g) => calendar[g]?.enabled && isInFolder(file, calendar[g]?.folder)
+    );
+    if (!periods.length) return;
+
+    // Obsidian may not have moved the metadata cache yet on rename.
+    if (renamed?.matchData.matchType === "frontmatter" && periods.includes(renamed.granularity)) {
+      return { ...renamed, filePath: file.path };
+    }
+
+    const entry = (
+      granularity: Granularity,
+      date: Moment,
+      matchType: MatchType,
+      exact = true
+    ): PeriodicNoteCachedMetadata => ({
+      calendarSet: calendar.id,
+      filePath: file.path,
+      date,
+      granularity,
+      canonicalDateStr: date.toISOString(),
+      matchData: { exact, matchType },
+    });
+
+    for (const period of periods) {
+      const value = parseFrontMatterEntry(frontmatter, period);
+      if (typeof value !== "string") continue;
+      const date = window.moment(value, DEFAULT_FORMAT[period], true);
+      if (!date.isValid()) continue;
+      if (
+        previous?.matchData.matchType === "frontmatter" &&
+        previous.granularity === period &&
+        previous.date.isSame(date)
+      ) return previous;
+      return entry(period, date, "frontmatter");
+    }
+
+    // Renames and settings changes invalidate filename matches separately.
+    if (previous?.matchData.matchType === "filename") return previous;
+    for (const period of periods) {
+      const formats = getPossibleFormats(calendar, period);
+      const date = window.moment(getDateInput(file, formats[0], period), formats, true);
+      if (date.isValid()) return entry(period, date, "filename");
+    }
+
+    const loose = getLooselyMatchedDate(file.basename);
+    if (loose) return entry(loose.granularity, loose.date, "filename", false);
   }
 
   /**
